@@ -26,6 +26,9 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+*.pdf
+Qwen3-Coder-30B-A3B-Instruct-Heretic.Q8_0.gguf
+
 # PyInstaller
 #   Usually these files are written by a python script from a template
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.

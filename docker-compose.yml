@@ -1,0 +1,117 @@
+# Coder RAG stack for 2x RTX 2080 Ti (22 GB each, 44 GB total, NVLink)
+#   llm    : llama.cpp server with your local GGUF (Qwen3-Coder-30B-A3B-Instruct-Heretic) baked into an image
+#            that is built locally from the file. All layers are offloaded to the GPUs and split across both
+#            cards (no CPU offload flags).
+#   chroma : vector DB holding the indexed PDF books
+#   agent  : FastAPI + LangGraph agent (Pydantic models). Embeddings run on CPU so the GPUs are left to the LLM.
+#
+# Only the agent is published to the host. llm and chroma are reachable inside the compose network only.
+# Why llama.cpp and not vLLM: Turing (sm75) lacks FlashAttention 2 and the Marlin quantization kernels
+# vLLM uses for MoE models. docker-compose.vllm.yml is kept for newer GPUs.
+
+name: coder-rag
+
+services:
+  llm:
+    build:
+      context: ./llm-gguf
+      # additional_contexts:
+      #   models: ${MODELS_DIR:-./models} # folder that contains the .gguf file
+      args:
+        LLAMA_TAG: ${LLAMA_TAG:-server-cuda}
+        MODEL_FILE: ${MODEL_FILE:-Qwen3-Coder-30B-A3B-Instruct-Heretic.Q8_0.gguf}
+    # image: local/qwen3-coder-heretic-llamacpp:latest
+    command:
+      - --alias
+      - ${SERVED_MODEL_NAME:-qwen-coder}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9000"
+      - --n-gpu-layers # 999 = every layer on the GPUs. There is no --cpu-moe / --n-cpu-moe, so experts stay in VRAM too.
+      - "999"
+      - --split-mode
+      - layer
+      - --tensor-split # share of the model per GPU, in order
+      - ${TENSOR_SPLIT:-1,1}
+      - --ctx-size # total context, shared by all --parallel slots
+      - ${CTX_SIZE:-32768}
+      - --parallel
+      - ${PARALLEL:-1}
+      - --cache-type-k
+      - ${KV_CACHE_TYPE:-f16}
+      - --cache-type-v
+      - ${KV_CACHE_TYPE:-f16}
+      - --jinja # needed for tool calling (the agent uses tools)
+    expose:
+      - "9000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 2 # or device_ids: ["0", "1"] to pick specific cards
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 90
+      start_period: 60s
+    restart: unless-stopped
+
+  chroma:
+    # Must match the chromadb client version installed in the agent image (both use CHROMA_VERSION).
+    image: chromadb/chroma:${CHROMA_VERSION:-1.5.6}
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes:
+      - chroma_data:/data
+    expose:
+      - "8000"
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: ./agent
+      args:
+        CHECKPOINT_DB: /data/checkpoints.sqlite
+        CHROMA_VERSION: ${CHROMA_VERSION:-1.5.6}
+        EMBED_MODEL: ${EMBED_MODEL:-BAAI/bge-small-en-v1.5}
+    # image: local/coder-rag-agent:latest
+    environment:
+      LLM_BASE_URL: http://llm:9000/v1
+      LLM_MODEL: ${SERVED_MODEL_NAME:-qwen-coder}
+      # Qwen3-Coder-Instruct has no thinking mode. Sampling follows Qwen's published defaults for it.
+      LLM_ENABLE_THINKING: "false"
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.7}
+      LLM_TOP_P: ${LLM_TOP_P:-0.8}
+      LLM_TOP_K: ${LLM_TOP_K:-20}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-8192}
+      CHROMA_HOST: chroma
+      CHROMA_PORT: "8000"
+      EMBED_MODEL: ${EMBED_MODEL:-BAAI/bge-small-en-v1.5}
+      AUTO_INGEST: ${AUTO_INGEST:-true}
+      API_KEY: ${API_KEY:-}
+    volumes:
+      - ./books:/books:ro # drop PDFs here, then POST /kb/scan (or rely on AUTO_INGEST at startup)
+      - agent_data:/data # uploaded PDFs
+    ports:
+      - "${AGENT_PORT:-8080}:8080"
+    depends_on:
+      llm:
+        condition: service_healthy
+      chroma:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=5)"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  chroma_data:
+  agent_data:

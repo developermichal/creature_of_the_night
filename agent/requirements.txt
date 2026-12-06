@@ -1,0 +1,17 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pydantic>=2.8
+pydantic-settings>=2.4
+
+# Agent
+langgraph>=1.0,<2
+langchain-core>=1.0,<2
+langchain-openai>=1.0,<2
+langgraph-checkpoint-sqlite>=3.0,<4
+
+# RAG: CPU embeddings (ONNX, no torch) and PDF text extraction.
+# chromadb is installed separately in the Dockerfile so its version matches the server image.
+fastembed>=0.5
+pypdf>=5.0
+numpy
