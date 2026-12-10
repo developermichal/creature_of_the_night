@@ -26,7 +26,6 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-vader/
 *.pdf
 Qwen3-Coder-30B-A3B-Instruct-Heretic.Q8_0.gguf
 
