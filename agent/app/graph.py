@@ -19,6 +19,7 @@ from .config import Settings
 from .kb import KnowledgeBase
 from .prompts import build_system_prompt
 from .tools import build_tools
+from .workspace import build_workspace_tools, workspace_rule
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     tool_rounds: int
+
 
 def build_graph(settings: Settings, kb: KnowledgeBase, checkpointer):
     llm = ChatOpenAI(
@@ -39,26 +41,30 @@ def build_graph(settings: Settings, kb: KnowledgeBase, checkpointer):
         max_retries=2,
         extra_body={
             "top_k": settings.llm_top_k,
+            # Qwen3-Coder has no thinking mode; keep this False for it
             "chat_template_kwargs": {
                 "enable_thinking": settings.llm_enable_thinking
             },
         },
     )
 
-    tools = build_tools(kb, settings)
-    tools_by_name = {tool.name: tool for tool in tools}
-    llm_with_tools = llm.bind_tools(tools)
+    kb_tools = build_tools(kb, settings)
+    ws_tools = build_workspace_tools()
+    tools_by_name = {tool.name: tool for tool in kb_tools + ws_tools}
 
     async def agent_node(
         state: AgentState,
         config: RunnableConfig,
     ) -> dict:
-        use_kb = config.get("configurable", {}).get("use_kb", True)
+        cfg = config.get("configurable", {})
+        use_kb = cfg.get("use_kb", True)
+        root = cfg.get("workspace_root")
 
         books = await asyncio.to_thread(kb.catalog) if use_kb else []
-        system = SystemMessage(
-            content=build_system_prompt(books, use_kb)
-        )
+        prompt = build_system_prompt(books, use_kb)
+        if root:
+            prompt += "\n\n" + workspace_rule(root)
+        system = SystemMessage(content=prompt)
 
         history = trim_messages(
             state["messages"],
@@ -69,12 +75,14 @@ def build_graph(settings: Settings, kb: KnowledgeBase, checkpointer):
             include_system=False,
         )
 
+        # KB tools only with use_kb, file tools only with an open folder
+        active = (kb_tools if use_kb else []) + (ws_tools if root else [])
         can_use_tools = (
-            use_kb
+            bool(active)
             and state.get("tool_rounds", 0) < settings.max_tool_rounds
         )
 
-        model = llm_with_tools if can_use_tools else llm
+        model = llm.bind_tools(active) if can_use_tools else llm
         reply = await model.ainvoke([system, *history], config)
 
         return {"messages": [reply]}
